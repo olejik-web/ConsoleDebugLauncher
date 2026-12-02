@@ -1,4 +1,3 @@
-:: .\debug_utf8.bat "C:\Users\Olegator\Desktop\AI-Diagnostics-Helper\build\x64-debug\AI-Diagnostics-Helper.exe"
 @echo off
 chcp 65001 >nul
 if errorlevel 1 (
@@ -14,13 +13,10 @@ if "%~1"=="" (
 )
 
 set "TARGET_EXE=%~1"
-echo BAT continued
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0attach_debugger.ps1"
 
 set "RESULT=%ERRORLEVEL%"
 
 echo Returned ExitCode: %RESULT%
-
-echo BAT finished
 
 exit /b %RESULT%
