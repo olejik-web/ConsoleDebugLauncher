@@ -8,3 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(ConsoleDebugLauncherExample
     main.cpp
 )
+
+if (MSVC)
+    target_compile_options(ConsoleDebugLauncherExample PRIVATE /utf-8)
+endif()
