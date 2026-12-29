@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
+# Checks the file's MZ and PE signatures to identify a Windows PE file.
 function Test-PEFile {
     param (
         [Parameter(Mandatory = $true)]
@@ -63,6 +64,7 @@ function Test-PEFile {
     }
 }
 
+# Checks whether Visual Studio is registered and its executable exists.
 function Test-VisualStudioInstalled {
     # Path to Visual Studio in Windows Registry
     $registryPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\devenv.exe"
@@ -85,6 +87,15 @@ function Test-VisualStudioInstalled {
     $exePath = $exePath.Trim('"')
 
     return Test-Path -LiteralPath $exePath -PathType Leaf
+}
+
+# Releases the process and primary thread handles without terminating the process.
+function Close-Process {
+    param(
+        [PROCESS_INFORMATION]$ProcessInfo
+    )
+    [NativeMethods]::CloseHandle($ProcessInfo.hProcess) | Out-Null
+    [NativeMethods]::CloseHandle($ProcessInfo.hThread) | Out-Null
 }
 
 # Resolve executable path
@@ -129,9 +140,95 @@ $startInfo.FileName = $exePath
 $startInfo.UseShellExecute = $false
 $startInfo.CreateNoWindow = $false
 
-$p = [System.Diagnostics.Process]::Start($startInfo)
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
 
-Write-Host "Process ID: $($p.Id)"
+public static class NativeMethods {
+    // TODO (P-3): Заменить типы C++ на типы C# для P/Invoke, убрать аннотации SAL ([in, optional] и т. п.).
+    // Указать CharSet.Unicode, объявить STARTUPINFO и PROCESS_INFORMATION, подключить класс через Add-Type.
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool CreateProcessW(
+        string lpApplicationName,
+        StringBuilder lpCommandLine,
+        IntPtr lpProcessAttributes,
+        IntPtr lpThreadAttributes,
+        bool bInheritHandles,
+        uint dwCreationFlags,
+        IntPtr lpEnvironment,
+        string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo,
+        out PROCESS_INFORMATION lpProcessInformation
+    );
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint ResumeThread(IntPtr hThread);
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct PROCESS_INFORMATION
+{
+    public IntPtr hProcess;
+    public IntPtr hThread;
+    public uint dwProcessId;
+    public uint dwThreadId;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct STARTUPINFO
+{
+    public uint cb;
+    public IntPtr lpReserved;
+    public IntPtr lpDesktop;
+    public IntPtr lpTitle;
+    public uint dwX;
+    public uint dwY;
+    public uint dwXSize;
+    public uint dwYSize;
+    public uint dwXCountChars;
+    public uint dwYCountChars;
+    public uint dwFillAttribute;
+    public uint dwFlags;
+    public ushort wShowWindow;
+    public ushort cbReserved2;
+    public IntPtr lpReserved2;
+    public IntPtr hStdInput;
+    public IntPtr hStdOutput;
+    public IntPtr hStdError;
+}
+'@
+
+$startupInfo = [STARTUPINFO]::new()
+$processInfo = [PROCESS_INFORMATION]::new()
+$startupInfo.cb = [Runtime.InteropServices.Marshal]::SizeOf([type][STARTUPINFO])
+$CREATE_SUSPENDED = [uint32]0x00000004
+
+
+$created = [NativeMethods]::CreateProcessW(
+    $exePath,
+    $null,
+    [IntPtr]::Zero,
+    [IntPtr]::Zero,
+    $false,
+    $CREATE_SUSPENDED,
+    [IntPtr]::Zero,
+    [NullString]::Value,
+    [ref]$startupInfo,
+    [ref]$processInfo
+)
+
+if (-not $created) {
+    $errorCode = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+    Write-Host "Unable to create process for executable: $exePath"
+    Write-Host "Error code: $errorCode"
+    exit 1
+}
+
+$p = [System.Diagnostics.Process]::GetProcessById($processInfo.dwProcessId)
+
+Write-Host "Process ID: $($processInfo.dwProcessId)"
 
 # Find process in Visual Studio
 $target = $null
@@ -146,7 +243,7 @@ $ProgressParameters = @{
 
 for ($i = 0; $i -lt 80 -and -not $target; $i++) {
     $target = $dte.Debugger.LocalProcesses |
-        Where-Object { $_.ProcessID -eq $p.Id } |
+        Where-Object { $_.ProcessID -eq $processInfo.dwProcessId } |
         Select-Object -First 1
     Write-Progress @ProgressParameters -PercentComplete (($i / 80) * 100)
     if (-not $target) {
@@ -156,7 +253,9 @@ for ($i = 0; $i -lt 80 -and -not $target; $i++) {
 
 # Check that DTE found application process
 if (-not $target) {
-    Write-Host "Unable to find process with PID: $($p.Id) in Visual Studio."
+    Write-Host "Unable to find process with PID: $($processInfo.dwProcessId) in Visual Studio."
+    Stop-Process -Id $processInfo.dwProcessId -Force -ErrorAction SilentlyContinue
+    Close-Process -ProcessInfo $processInfo
     exit 2
 }
 
@@ -172,16 +271,50 @@ catch {
     Write-Host "Unable to attach debugger to target process."
     Write-Host "Details: $($_.Exception.Message)"
 
-    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    Stop-Process -Id $processInfo.dwProcessId -Force -ErrorAction SilentlyContinue
+    Close-Process -ProcessInfo $processInfo
     exit 3
+}
+
+$debugged = $null
+for ($i = 0; $i -lt 80 -and -not $debugged; $i++) {
+    $debugged = $dte.Debugger.DebuggedProcesses |
+        Where-Object { $_.ProcessID -eq $processInfo.dwProcessId } |
+        Select-Object -First 1
+    if (-not $debugged) {
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+if (-not $debugged) {
+    Write-Host "Unable to find debugged process with PID: $($processInfo.dwProcessId) in Visual Studio."
+    Stop-Process -Id $processInfo.dwProcessId -Force -ErrorAction SilentlyContinue
+    Close-Process -ProcessInfo $processInfo
+    exit 4
 }
 
 Write-Host 'Debugger attached'
 
+$resumeResult = [NativeMethods]::ResumeThread($processInfo.hThread)
+
+if ($resumeResult -eq [uint32]::MaxValue) {
+    Write-Host "Unable to resume thread for process with PID: $($processInfo.dwProcessId)."
+    Stop-Process -Id $processInfo.dwProcessId -Force -ErrorAction SilentlyContinue
+    Close-Process -ProcessInfo $processInfo
+    exit 5
+}
+
+if ($resumeResult -ne 1) {
+    Write-Host "Warning: ResumeThread returned $resumeResult for process with PID: $($processInfo.dwProcessId)."
+    Stop-Process -Id $processInfo.dwProcessId -Force -ErrorAction SilentlyContinue
+    Close-Process -ProcessInfo $processInfo
+    exit 6
+}
+
 # Wait for application
 $p.WaitForExit()
-$p.Refresh()
-
-Write-Host "Application ExitCode: $($p.ExitCode)"  
-
-exit $p.ExitCode
+$applicationExitCode = $p.ExitCode
+Close-Process -ProcessInfo $processInfo
+$p.Dispose()
+Write-Host "Application ExitCode: $($applicationExitCode)"  
+exit $applicationExitCode
